@@ -1,13 +1,13 @@
--- 06_notes.sql - concurrency walkthrough + backup/recover commands (comments only)
+-- 06_notes.sql - concurrency walkthrough + backup/recover (comments only)
 -- =====================================================================
 -- 6. CONCURRENCY DEMO (manual, two SQL*Plus sessions - run by hand)
---    Session A: BEGIN pkg_university.register_student(3, 1); END;  -- Carol, no COMMIT yet
---    Session B: BEGIN pkg_university.register_student(3, 1); END;  -- blocks on FOR UPDATE lock
+--    Session A: BEGIN pkg_university.register_student(5, 34); END;  -- no COMMIT yet
+--    Session B: BEGIN pkg_university.register_student(5, 34); END;  -- blocks on FOR UPDATE lock
 --    Session A: COMMIT;                                       -- lock released
---    Session B: now fails UNIQUE(student,section) or seat-full:
+--    Session B: now fails UNIQUE(student,offering) or seat-full:
 --               the row lock made the two registrations serial instead
 --               of both seeing the same free seat. ROLLBACK in B.
---    (Same pattern protects record_payment's fee row.)
+--    (Same pattern protects record_payment's student_fees row.)
 -- =====================================================================
 
 -- =====================================================================
