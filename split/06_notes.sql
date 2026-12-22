@@ -1,0 +1,20 @@
+-- 06_notes.sql - concurrency walkthrough + backup/recover commands (comments only)
+-- =====================================================================
+-- 6. CONCURRENCY DEMO (manual, two SQL*Plus sessions - run by hand)
+--    Session A: BEGIN pkg_university.register_student(3, 1); END;  -- Carol, no COMMIT yet
+--    Session B: BEGIN pkg_university.register_student(3, 1); END;  -- blocks on FOR UPDATE lock
+--    Session A: COMMIT;                                       -- lock released
+--    Session B: now fails UNIQUE(student,section) or seat-full:
+--               the row lock made the two registrations serial instead
+--               of both seeing the same free seat. ROLLBACK in B.
+--    (Same pattern protects record_payment's fee row.)
+-- =====================================================================
+
+-- =====================================================================
+-- 7. BACKUP & RECOVER (Data Pump - run from the OS, not SQL)
+--    One-time:  CREATE DIRECTORY uni_backup AS '/path/to/backup';
+--               GRANT READ, WRITE ON DIRECTORY uni_backup TO <user>;
+--    Backup:    expdp <user>/<pwd> DIRECTORY=uni_backup FILE=university.dmp SCHEMAS=<user>
+--    Recover:   impdp <user>/<pwd> DIRECTORY=uni_backup FILE=university.dmp SCHEMAS=<user>
+--               (process of restore: drop schema objects, then impdp re-creates them)
+-- =====================================================================
