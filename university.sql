@@ -62,7 +62,7 @@ CREATE TABLE instructors (
   last_name     VARCHAR2(40) NOT NULL,
   academic_rank VARCHAR2(20) NOT NULL,
   email         VARCHAR2(100) NOT NULL UNIQUE,
-  phone         VARCHAR2(20) NOT NULL,
+  phone         VARCHAR2(20),
   hire_date     DATE NOT NULL,
   monthly_salary NUMBER(10,2) NOT NULL CHECK (monthly_salary >= 0),
   department_id NUMBER(6) NOT NULL REFERENCES departments(department_id),
@@ -78,7 +78,7 @@ CREATE TABLE students (
   gender         CHAR(1) NOT NULL CHECK (gender IN ('M','F')),
   date_of_birth  DATE NOT NULL,
   email          VARCHAR2(100) NOT NULL UNIQUE,
-  phone          VARCHAR2(20) NOT NULL,
+  phone          VARCHAR2(20),
   department_id  NUMBER(6) NOT NULL REFERENCES departments(department_id),
   admission_year NUMBER(4) NOT NULL,
   study_level    NUMBER(1) NOT NULL CHECK (study_level > 0),
@@ -234,19 +234,21 @@ CREATE OR REPLACE TRIGGER trg_payment_fee
 AFTER INSERT OR UPDATE OF amount, fee_id OR DELETE ON payments
 FOR EACH ROW
 DECLARE
-  v_delta NUMBER;
+  PROCEDURE add_to_fee(p_fee_id IN NUMBER, p_delta IN NUMBER) IS
+  BEGIN
+    UPDATE student_fees
+       SET amount_paid = amount_paid + p_delta,
+           status = CASE
+                      WHEN amount_paid + p_delta >= tuition_amount + services_amount - discount_amount THEN 'PAID'
+                      WHEN amount_paid + p_delta > 0 THEN 'PARTIAL'
+                      ELSE 'UNPAID' END
+     WHERE fee_id = p_fee_id;
+  END;
 BEGIN
-  IF INSERTING THEN      v_delta := :NEW.amount;
-  ELSIF DELETING THEN    v_delta := -:OLD.amount;
-  ELSE                   v_delta := :NEW.amount - :OLD.amount;
-  END IF;
-  UPDATE student_fees
-     SET amount_paid = amount_paid + v_delta,
-         status = CASE
-                    WHEN amount_paid + v_delta >= tuition_amount + services_amount - discount_amount THEN 'PAID'
-                    WHEN amount_paid + v_delta > 0 THEN 'PARTIAL'
-                    ELSE 'UNPAID' END
-   WHERE fee_id = NVL(:NEW.fee_id, :OLD.fee_id);
+  -- An UPDATE undoes the old payment and applies the new one, so moving a
+  -- payment to another fee corrects both fees.
+  IF UPDATING OR DELETING THEN  add_to_fee(:OLD.fee_id, -:OLD.amount); END IF;
+  IF INSERTING OR UPDATING THEN add_to_fee(:NEW.fee_id, :NEW.amount);  END IF;
 END;
 /
 
