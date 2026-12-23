@@ -1,0 +1,4 @@
+# Local database passwords and backup files
+.secrets/
+backup/
+.DS_Store
