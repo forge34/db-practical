@@ -1,20 +1,25 @@
--- 06_notes.sql - concurrency walkthrough + backup/recover (comments only)
+-- 06_notes.sql - concurrency control and backup/recovery (comments only)
 -- =====================================================================
--- 6. CONCURRENCY DEMO (manual, two SQL*Plus sessions - run by hand)
---    Session A: BEGIN pkg_university.register_student(5, 34); END;  -- no COMMIT yet
---    Session B: BEGIN pkg_university.register_student(5, 34); END;  -- blocks on FOR UPDATE lock
---    Session A: COMMIT;                                       -- lock released
---    Session B: now fails UNIQUE(student,offering) or seat-full:
---               the row lock made the two registrations serial instead
---               of both seeing the same free seat. ROLLBACK in B.
---    (Same pattern protects record_payment's student_fees row.)
+-- 6. CONCURRENCY CONTROL                     run: scripts/concurrency_demo.sh
+--    Problem  : two students register for the last seat at the same time. Both
+--               sessions count the seats before either commits, both see one
+--               free, and the offering ends up overbooked.
+--    Technique: register_student locks the course_offerings row with
+--               SELECT ... FOR UPDATE before counting, so registrations for the
+--               same offering run one after the other. Other offerings are not
+--               blocked. record_payment locks its student_fees row the same way.
+--    By hand  : open two connections and run the files in split/concurrency/:
+--               1_setup, then 2_without_lock in both sessions, 4_check
+--               (OVERBOOKED); 1_setup, then 3_with_lock in both, 4_check
+--               (CONSISTENT); 5_cleanup.
 -- =====================================================================
 
 -- =====================================================================
--- 7. BACKUP & RECOVER (Data Pump - run from the OS, not SQL)
---    One-time:  CREATE DIRECTORY uni_backup AS '/path/to/backup';
---               GRANT READ, WRITE ON DIRECTORY uni_backup TO <user>;
---    Backup:    expdp <user>/<pwd> DIRECTORY=uni_backup FILE=university.dmp SCHEMAS=<user>
---    Recover:   impdp <user>/<pwd> DIRECTORY=uni_backup FILE=university.dmp SCHEMAS=<user>
---               (process of restore: drop schema objects, then impdp re-creates them)
+-- 7. BACKUP & RECOVERY (Data Pump)     run: scripts/backup_recovery_demo.sh
+--    Backup   : expdp PARFILE=... SCHEMAS=UNIVERSITY DIRECTORY=UNI_BACKUP
+--    Disaster : 00_nuke.sql drops every table and the package
+--    Recovery : impdp PARFILE=... SCHEMAS=UNIVERSITY DIRECTORY=UNI_BACKUP
+--    Proof    : 07_data_fingerprint.sql gives the same result before and after.
+--    A Data Pump export is a logical backup: it restores the schema as it was
+--    when the export ran; changes made after it are not included.
 -- =====================================================================

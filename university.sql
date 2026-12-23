@@ -62,7 +62,7 @@ CREATE TABLE instructors (
   last_name     VARCHAR2(40) NOT NULL,
   academic_rank VARCHAR2(20) NOT NULL,
   email         VARCHAR2(100) NOT NULL UNIQUE,
-  phone         VARCHAR2(20) NOT NULL,
+  phone         VARCHAR2(20),
   hire_date     DATE NOT NULL,
   monthly_salary NUMBER(10,2) NOT NULL CHECK (monthly_salary >= 0),
   department_id NUMBER(6) NOT NULL REFERENCES departments(department_id),
@@ -78,7 +78,7 @@ CREATE TABLE students (
   gender         CHAR(1) NOT NULL CHECK (gender IN ('M','F')),
   date_of_birth  DATE NOT NULL,
   email          VARCHAR2(100) NOT NULL UNIQUE,
-  phone          VARCHAR2(20) NOT NULL,
+  phone          VARCHAR2(20),
   department_id  NUMBER(6) NOT NULL REFERENCES departments(department_id),
   admission_year NUMBER(4) NOT NULL,
   study_level    NUMBER(1) NOT NULL CHECK (study_level > 0),
@@ -234,19 +234,21 @@ CREATE OR REPLACE TRIGGER trg_payment_fee
 AFTER INSERT OR UPDATE OF amount, fee_id OR DELETE ON payments
 FOR EACH ROW
 DECLARE
-  v_delta NUMBER;
+  PROCEDURE add_to_fee(p_fee_id IN NUMBER, p_delta IN NUMBER) IS
+  BEGIN
+    UPDATE student_fees
+       SET amount_paid = amount_paid + p_delta,
+           status = CASE
+                      WHEN amount_paid + p_delta >= tuition_amount + services_amount - discount_amount THEN 'PAID'
+                      WHEN amount_paid + p_delta > 0 THEN 'PARTIAL'
+                      ELSE 'UNPAID' END
+     WHERE fee_id = p_fee_id;
+  END;
 BEGIN
-  IF INSERTING THEN      v_delta := :NEW.amount;
-  ELSIF DELETING THEN    v_delta := -:OLD.amount;
-  ELSE                   v_delta := :NEW.amount - :OLD.amount;
-  END IF;
-  UPDATE student_fees
-     SET amount_paid = amount_paid + v_delta,
-         status = CASE
-                    WHEN amount_paid + v_delta >= tuition_amount + services_amount - discount_amount THEN 'PAID'
-                    WHEN amount_paid + v_delta > 0 THEN 'PARTIAL'
-                    ELSE 'UNPAID' END
-   WHERE fee_id = NVL(:NEW.fee_id, :OLD.fee_id);
+  -- An UPDATE undoes the old payment and applies the new one, so moving a
+  -- payment to another fee corrects both fees.
+  IF UPDATING OR DELETING THEN  add_to_fee(:OLD.fee_id, -:OLD.amount); END IF;
+  IF INSERTING OR UPDATING THEN add_to_fee(:NEW.fee_id, :NEW.amount);  END IF;
 END;
 /
 
@@ -2702,6 +2704,62 @@ COMMIT;
 SET FEEDBACK ON
 PROMPT Seed data loaded and committed.
 
+-- The identity ALTERs in the seed mark some triggers INVALID; recompile them.
+EXEC DBMS_UTILITY.COMPILE_SCHEMA(USER, FALSE)
+
+-- 04_sql_operations.sql - SELECT / INSERT / UPDATE / DELETE on the seeded data.
+-- The changes run in one transaction that is rolled back, so the data ends
+-- exactly as it started and the script can be run again.
+
+-- 1) Join: fees of the students who still owe money, highest balance first.
+SELECT s.student_code, s.first_name || ' ' || s.last_name AS student_name,
+       d.dept_name, m.semester_code, f.total_amount, f.amount_paid, f.balance
+  FROM student_fees f
+  JOIN students s    ON s.student_id = f.student_id
+  JOIN departments d ON d.department_id = s.department_id
+  JOIN semesters m   ON m.semester_id = f.semester_id
+ WHERE f.balance > 0
+ ORDER BY f.balance DESC, s.student_code
+ FETCH FIRST 10 ROWS ONLY;
+
+-- 2) Aggregate: average mark per course, for courses with 10+ graded students.
+SELECT c.course_code, c.course_title, COUNT(*) AS graded_students,
+       ROUND(AVG(g.total_mark), 2) AS average_mark
+  FROM grades g
+  JOIN enrollments e      ON e.enrollment_id = g.enrollment_id
+  JOIN course_offerings o ON o.offering_id = e.offering_id
+  JOIN courses c          ON c.course_id = o.course_id
+ WHERE g.final_mark IS NOT NULL
+ GROUP BY c.course_code, c.course_title
+HAVING COUNT(*) >= 10
+ ORDER BY average_mark DESC, c.course_code;
+
+-- 3) INSERT, UPDATE, DELETE, then ROLLBACK the whole transaction.
+SELECT COUNT(*) AS classrooms_before FROM classrooms;
+
+INSERT INTO classrooms (room_code, building, floor_no, capacity, room_type)
+VALUES ('DEMO-1', 'Demo Building', 1, 30, 'CLASSROOM');
+
+UPDATE classrooms SET capacity = 35 WHERE room_code = 'DEMO-1';
+
+SELECT room_code, building, capacity FROM classrooms WHERE room_code = 'DEMO-1';
+
+DELETE FROM classrooms WHERE room_code = 'DEMO-1';
+
+INSERT INTO classrooms (room_code, building, floor_no, capacity, room_type)
+VALUES ('DEMO-2', 'Demo Building', 1, 30, 'CLASSROOM');
+
+ROLLBACK;
+
+SELECT COUNT(*) AS classrooms_after_rollback FROM classrooms;
+
+-- 4) Data consistency: every fee's amount_paid must equal the sum of its
+--    payments (kept in step by trg_payment_fee). Expected: 0.
+SELECT COUNT(*) AS inconsistent_fees
+  FROM student_fees f
+ WHERE f.amount_paid <> (SELECT NVL(SUM(p.amount), 0)
+                           FROM payments p WHERE p.fee_id = f.fee_id);
+
 -- 05_demo.sql - demos on seeded data (after 09_seed_data.sql):
 -- student 2 -> offering 25 (last free seat), grade for enrollment 1,
 -- attendance session 17/enrollment 303, payment on fee 86 (student 6).
@@ -2774,24 +2832,29 @@ BEGIN
 END;
 /
 
--- 06_notes.sql - concurrency walkthrough + backup/recover (comments only)
+-- 06_notes.sql - concurrency control and backup/recovery (comments only)
 -- =====================================================================
--- 6. CONCURRENCY DEMO (manual, two SQL*Plus sessions - run by hand)
---    Session A: BEGIN pkg_university.register_student(5, 34); END;  -- no COMMIT yet
---    Session B: BEGIN pkg_university.register_student(5, 34); END;  -- blocks on FOR UPDATE lock
---    Session A: COMMIT;                                       -- lock released
---    Session B: now fails UNIQUE(student,offering) or seat-full:
---               the row lock made the two registrations serial instead
---               of both seeing the same free seat. ROLLBACK in B.
---    (Same pattern protects record_payment's student_fees row.)
+-- 6. CONCURRENCY CONTROL                     run: scripts/concurrency_demo.sh
+--    Problem  : two students register for the last seat at the same time. Both
+--               sessions count the seats before either commits, both see one
+--               free, and the offering ends up overbooked.
+--    Technique: register_student locks the course_offerings row with
+--               SELECT ... FOR UPDATE before counting, so registrations for the
+--               same offering run one after the other. Other offerings are not
+--               blocked. record_payment locks its student_fees row the same way.
+--    By hand  : open two connections and run the files in split/concurrency/:
+--               1_setup, then 2_without_lock in both sessions, 4_check
+--               (OVERBOOKED); 1_setup, then 3_with_lock in both, 4_check
+--               (CONSISTENT); 5_cleanup.
 -- =====================================================================
 
 -- =====================================================================
--- 7. BACKUP & RECOVER (Data Pump - run from the OS, not SQL)
---    One-time:  CREATE DIRECTORY uni_backup AS '/path/to/backup';
---               GRANT READ, WRITE ON DIRECTORY uni_backup TO <user>;
---    Backup:    expdp <user>/<pwd> DIRECTORY=uni_backup FILE=university.dmp SCHEMAS=<user>
---    Recover:   impdp <user>/<pwd> DIRECTORY=uni_backup FILE=university.dmp SCHEMAS=<user>
---               (process of restore: drop schema objects, then impdp re-creates them)
+-- 7. BACKUP & RECOVERY (Data Pump)     run: scripts/backup_recovery_demo.sh
+--    Backup   : expdp PARFILE=... SCHEMAS=UNIVERSITY DIRECTORY=UNI_BACKUP
+--    Disaster : 00_nuke.sql drops every table and the package
+--    Recovery : impdp PARFILE=... SCHEMAS=UNIVERSITY DIRECTORY=UNI_BACKUP
+--    Proof    : 07_data_fingerprint.sql gives the same result before and after.
+--    A Data Pump export is a logical backup: it restores the schema as it was
+--    when the export ran; changes made after it are not included.
 -- =====================================================================
 
